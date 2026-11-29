@@ -13,6 +13,14 @@ Endpoints (all require X-Api-Key, which authenticates a principal):
 No endpoint modifies the constitution, grants a capability without
 a lease/approval, or approves on behalf of a human. Approve rejects
 agent approvers. Revoke marks a lease revoked (irreversible).
+
+Integration 1 (v1.1.0): every decision is recorded in Synapse
+Ledger as a GOVERNANCE_DECISION event through the Synapse adapter
+(sail/ledger/synapse_adapter.py), and evidence references may cite
+Synapse events ("synapse:<event_id>"). The adapter is configured
+by SYNAPSE_BASE_URL / SYNAPSE_API_KEY. A Synapse outage never
+changes a decision outcome; it is reported honestly as
+synapse_recorded=false with synapse_evidence_status UNKNOWN.
 """
 from __future__ import annotations
 
@@ -33,6 +41,9 @@ from ..identity.principals import get_principal
 from ..ledger.synapse_adapter import SynapseAdapter
 
 READ_ONLY_NOTE = "SAIL authorizes; it does not execute the authorized action."
+SERVICE_VERSION = "1.1.0"
+CONTRACT_VERSION = "1.0"
+PAYLOAD_SCHEMAS = ["governance.decision/1.0"]
 
 
 class ApproveRequest(BaseModel):
@@ -53,13 +64,13 @@ class RevokeRequest(BaseModel):
     lease_id: str
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def create_app(db_path: str | None = None, synapse: SynapseAdapter | None = None) -> FastAPI:
     store = Store(db_path)
-    engine = DecisionEngine(store)
+    synapse = synapse if synapse is not None else SynapseAdapter()
+    engine = DecisionEngine(store, synapse=synapse)
     approvals = ApprovalEngine(store)
-    synapse = SynapseAdapter()
 
-    app = FastAPI(title="SAIL", version="1.0.0",
+    app = FastAPI(title="SAIL", version=SERVICE_VERSION,
                   description="Sovereign Autonomous Infrastructure Layer — "
                               "deterministic constitutional governance. " + READ_ONLY_NOTE)
 
@@ -71,9 +82,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.get("/api/v1/governance/health")
     async def health():
-        return {"service": "sail", "version": "1.0.0",
+        return {"service": "sail", "version": SERVICE_VERSION,
+                "contract_version": CONTRACT_VERSION,
+                "payload_schemas": PAYLOAD_SCHEMAS,
                 "authority": get_authority()["authority_id"],
-                "synapse_adapter": synapse.status}
+                "synapse_adapter": synapse.status,
+                "synapse_base_url": synapse.base_url}
 
     @app.get("/api/v1/governance/constitution")
     async def constitution(principal=Depends(require_principal)):
@@ -88,6 +102,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "decisions": len(store.list_decisions()),
                 "leases": len(store.list_leases()),
                 "synapse_adapter": synapse.status,
+                "synapse_base_url": synapse.base_url,
                 "status": "HEALTHY" if chain["valid"] else "FAILED"}
 
     @app.post("/api/v1/governance/evaluate")

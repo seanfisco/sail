@@ -6,6 +6,9 @@ services:
       SAIL_DB_PATH: /app/data/sail.db
       # Rotate before any non-local use:
       SAIL_HMAC_SECRET: change-me-before-any-non-local-use
+      # Integration 1: where SAIL records decisions.
+      SYNAPSE_BASE_URL: http://synapse:8000
+      SYNAPSE_API_KEY: change-me-before-any-non-local-use
     ports: ["8002:8002"]
     volumes: [sail-data:/app/data]
 volumes:

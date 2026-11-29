@@ -332,7 +332,19 @@ def test_self_amendment_rejection():
     assert r["reason"] == "UNKNOWN_LAW"
 
 
-# -- audit chain / integrity / synapse stub --------------------------------
+# -- synapse adapter (Integration 1) ------------------------------------
+
+def test_synapse_adapter_is_integrated_client():
+    # The Genesis stub is replaced by a real client in 1.1.0. Unit
+    # behaviour of the client is covered in test_synapse_adapter.py;
+    # here the integration point is checked: the app wires the real
+    # adapter and the health endpoint reports it.
+    adapter = SynapseAdapter()
+    assert adapter.status == "INTEGRATED"
+    assert adapter.base_url.startswith("http://127.0.0.1:")
+
+
+# -- audit chain / integrity ------------------------------------------
 
 def test_audit_chain_valid_and_tamper_detected(tmp_path):
     db_path = str(tmp_path / "audit.db")
@@ -356,14 +368,5 @@ def test_integrity_endpoint(client):
     body = r.json()
     assert body["status"] == "HEALTHY"
     assert body["audit_chain"]["valid"] is True
-    assert body["synapse_adapter"] == "UNINTEGRATED"
+    assert body["synapse_adapter"] == "INTEGRATED"
     assert body["constitution"]["policy_version"] == "constitution-1.0"
-
-
-def test_synapse_adapter_is_unintegrated_stub():
-    adapter = SynapseAdapter()
-    assert adapter.status == "UNINTEGRATED"
-    result = adapter.record_event({"event_type": "TEST"})
-    assert result["status"] == "UNINTEGRATED"
-    assert result["event_recorded_in_synapse"] is False
-    assert adapter.verify_chain()["status"] == "UNINTEGRATED"

@@ -3,7 +3,7 @@
 Pipeline (always in this order):
   REQUEST -> AUTHENTICATE PRINCIPAL -> LOAD CONSTITUTION -> LOAD POLICY
   -> VALIDATE EVIDENCE -> CHECK CAPABILITY -> CHECK SCOPE -> CHECK LEASE
-  -> CHECK APPROVAL -> DECISION -> AUDIT EVENT
+  -> CHECK APPROVAL -> DECISION -> AUDIT EVENT -> RECORD IN SYNAPSE
 
 An LLM may explain a decision. An LLM may not approve a request.
 Same policy version + request + evidence + state = same decision.
@@ -19,6 +19,17 @@ Decision states: APPROVED | DENIED | HOLD | ESCALATED | REVOKED | EXPIRED.
   defined state, not a silent approval).
 - REVOKED: the lease backing the request was revoked.
 - EXPIRED: the lease backing the request has expired.
+
+Integration 1 (v1.1.0): every decision is also recorded in Synapse
+Ledger as a GOVERNANCE_DECISION event (Integration Contract §5, §8).
+Recording never changes the decision outcome — SAIL stays operable
+when Synapse is unreachable — but the outcome is reported honestly:
+synapse_recorded is False and synapse_evidence_status is UNKNOWN
+when Synapse did not confirm the recording, and the failure is
+recorded in SAIL's own audit log. Evidence references may cite
+Synapse events ("synapse:<event_id>"); an unverifiable cited event
+is UNKNOWN evidence and cannot support an APPROVED decision that
+depends on it, and a hash-mismatched cited event is INVALID.
 """
 from __future__ import annotations
 
@@ -31,6 +42,7 @@ from ..capabilities.capability import get_capability
 from ..capabilities.leases import CapabilityLease, validate_lease
 from ..constitution.laws import CONSTITUTION_VERSION
 from ..evidence.verification import request_fingerprint, verify_evidence
+from ..ledger.synapse_adapter import SynapseAdapter
 from .policy_engine import check_policy_version, load_policy
 
 
@@ -43,6 +55,7 @@ class EvaluateRequest(BaseModel):
     policy_version: str | None = None
     approval_reference: str | None = None
     lease_id: str | None = None
+    correlation_id: str | None = None
 
 
 def _utcnow() -> datetime:
@@ -69,15 +82,60 @@ def _decision_record(principal_id: str, capability: str, resource: str,
 
 
 class DecisionEngine:
-    def __init__(self, store):
+    def __init__(self, store, synapse=None):
         self.store = store
+        # The adapter is env-configured (SYNAPSE_BASE_URL / SYNAPSE_API_KEY).
+        # Passing synapse=None constructs the real client; tests may
+        # inject a client backed by a mock transport or a dead URL.
+        self.synapse = synapse if synapse is not None else SynapseAdapter()
 
     def evaluate(self, req: EvaluateRequest, principal: dict,
                  now: datetime | None = None) -> dict:
+        """Decide, then record the decision in Synapse (best-effort,
+        reported honestly). The decision outcome is never changed by
+        the recording step."""
+        record, lease_id = self._decide(req, principal, now)
+        correlation_id = req.correlation_id or str(uuid.uuid4())
+        record["correlation_id"] = correlation_id
+        self._record_in_synapse(record, lease_id, correlation_id)
+        return record
+
+    def _record_in_synapse(self, record: dict, lease_id: str | None,
+                           correlation_id: str) -> None:
+        """Append the GOVERNANCE_DECISION event; attach the truthful
+        recording status to the record and audit the outcome locally.
+        Never raises: a recording failure must not crash evaluation."""
+        try:
+            result = self.synapse.record_decision(record, lease_id, correlation_id)
+        except Exception as exc:  # defensive: the adapter must not raise
+            result = {"status": "FAILED", "synapse_recorded": False,
+                      "synapse_event_id": None,
+                      "synapse_evidence_status": "UNKNOWN",
+                      "reason": f"ADAPTER_ERROR:{type(exc).__name__}"}
+        record["synapse_recorded"] = bool(result.get("synapse_recorded"))
+        record["synapse_event_id"] = result.get("synapse_event_id")
+        record["synapse_evidence_status"] = result.get(
+            "synapse_evidence_status", "UNKNOWN")
+        if not record["synapse_recorded"]:
+            record["synapse_error"] = result.get("reason")
+            self.store.append_audit(
+                "SYNAPSE_RECORD_FAILED", record["principal_id"],
+                record["decision_id"],
+                result.get("reason", "UNKNOWN"))
+        else:
+            self.store.append_audit(
+                "SYNAPSE_RECORD_OK", record["principal_id"],
+                record["decision_id"], result.get("synapse_event_id") or "")
+
+    def _decide(self, req: EvaluateRequest, principal: dict,
+                now: datetime | None = None) -> tuple[dict, str | None]:
+        """The deterministic decision pipeline. Returns
+        (decision_record, effective_lease_id_or_None)."""
         now = now or _utcnow()
         now_iso = now.isoformat()
+        effective_lease_id: str | None = None
 
-        def deny(reason: str, verification_status: str = "INVALID") -> dict:
+        def deny(reason: str, verification_status: str = "INVALID") -> tuple[dict, str | None]:
             record = _decision_record(
                 req.principal_id, req.capability, req.resource, "DENIED",
                 CONSTITUTION_VERSION, req.evidence_references,
@@ -85,7 +143,7 @@ class DecisionEngine:
             self.store.save_decision(record)
             self.store.append_audit("DECISION_DENIED", principal["principal_id"],
                                     record["decision_id"], reason)
-            return {**record, "reason": reason}
+            return {**record, "reason": reason}, effective_lease_id
 
         # 1. Authenticate: the authenticated principal must be the requester.
         if principal["principal_id"] != req.principal_id:
@@ -99,14 +157,24 @@ class DecisionEngine:
         policy = load_policy(req.capability)
         if policy is None:
             return deny("UNKNOWN_CAPABILITY")
-        # 4. Validate evidence.
+        # 4. Validate evidence, including Synapse-cited evidence.
         fingerprint = request_fingerprint(req.principal_id, req.capability,
                                           req.resource, policy_version)
+        verifier = (self.synapse.verify_evidence_reference
+                    if self.synapse is not None else None)
         evidence = verify_evidence(req.evidence_references,
-                                   req.proof_reference, fingerprint)
+                                   req.proof_reference, fingerprint,
+                                   synapse_verifier=verifier)
+        if evidence["synapse_invalid"]:
+            return deny("EVIDENCE_INVALID", verification_status="INVALID")
+        if policy.requires_evidence and evidence["synapse_unknown"]:
+            return deny("EVIDENCE_UNKNOWN", verification_status="UNKNOWN")
         if policy.requires_evidence and not evidence["valid"]:
             return deny(evidence["reason"])
-        verification_status = "VERIFIED" if evidence["valid"] else "UNKNOWN"
+        if evidence["synapse_unknown"] or not evidence["valid"]:
+            verification_status = "UNKNOWN"
+        else:
+            verification_status = "VERIFIED"
         # 5. Protected capability: human approval required. Without an
         #    approval reference the request is HELD, never approved.
         if policy.requires_human_approval and not req.approval_reference:
@@ -118,7 +186,7 @@ class DecisionEngine:
             self.store.append_audit("DECISION_HELD", principal["principal_id"],
                                     record["decision_id"],
                                     "HUMAN_APPROVAL_REQUIRED")
-            return {**record, "reason": "HUMAN_APPROVAL_REQUIRED"}
+            return {**record, "reason": "HUMAN_APPROVAL_REQUIRED"}, None
         if policy.requires_human_approval and req.approval_reference:
             approval = self.store.get_approval(req.approval_reference)
             if approval is None or approval["status"] != "APPROVED":
@@ -134,6 +202,7 @@ class DecisionEngine:
                 raw = self.store.get_lease(req.lease_id)
                 if raw is None:
                     return deny("LEASE_NOT_FOUND")
+                effective_lease_id = req.lease_id
                 lease = CapabilityLease(
                     lease_id=raw["lease_id"], principal_id=raw["principal_id"],
                     capability=raw["capability"],
@@ -153,7 +222,7 @@ class DecisionEngine:
                     self.store.append_audit(
                         "DECISION_REVOKED", principal["principal_id"],
                         record["decision_id"], "LEASE_REVOKED")
-                    return {**record, "reason": "LEASE_REVOKED"}
+                    return {**record, "reason": "LEASE_REVOKED"}, effective_lease_id
                 if now >= lease.expires_at:
                     record = _decision_record(
                         req.principal_id, req.capability, req.resource,
@@ -163,7 +232,7 @@ class DecisionEngine:
                     self.store.append_audit(
                         "DECISION_EXPIRED", principal["principal_id"],
                         record["decision_id"], "LEASE_EXPIRED")
-                    return {**record, "reason": "LEASE_EXPIRED"}
+                    return {**record, "reason": "LEASE_EXPIRED"}, effective_lease_id
                 if not validate_lease(lease, req.principal_id, req.capability,
                                       req.resource, now):
                     return deny("LEASE_INVALID")
@@ -172,6 +241,7 @@ class DecisionEngine:
                                             req.resource, now_iso)
                 if raw is None:
                     return deny("MISSING_LEASE")
+                effective_lease_id = raw["lease_id"]
         # 7. Approved.
         record = _decision_record(
             req.principal_id, req.capability, req.resource, "APPROVED",
@@ -180,4 +250,4 @@ class DecisionEngine:
         self.store.save_decision(record)
         self.store.append_audit("DECISION_APPROVED", principal["principal_id"],
                                 record["decision_id"], "OK")
-        return {**record, "reason": "OK"}
+        return {**record, "reason": "OK"}, effective_lease_id

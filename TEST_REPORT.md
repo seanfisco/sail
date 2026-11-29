@@ -52,3 +52,40 @@ Uvicorn started on 127.0.0.1:8002 with a temporary database
 - POST /api/v1/governance/evaluate (no lease) → 200, DENIED / MISSING_LEASE (fail-closed, as designed)
 
 No test was reported as passing without being executed.
+
+## Integration 1 — Synapse ↔ SAIL (1.1.0), verified 2026-11-29
+
+Suite: **39 passed, 0 failed** (run twice, same result).
+- 22 Genesis tests, unchanged in behaviour, except the two
+  stub-era assertions updated for the real client:
+  `test_integrity_endpoint` now expects `synapse_adapter`
+  `INTEGRATED`; `test_synapse_adapter_is_unintegrated_stub`
+  replaced by `test_synapse_adapter_is_integrated_client`.
+- 11 new adapter unit tests (`tests/test_synapse_adapter.py`,
+  httpx.MockTransport, no live server): record success with
+  hash verification by re-fetch, duplicate 409 resolved as
+  RECORDED_DUPLICATE, unreachable Synapse fails closed
+  (SERVICE_UNAVAILABLE, UNKNOWN), server 500 fails closed,
+  evidence verification VERIFIED / HASH_MISMATCH→INVALID /
+  absent→UNKNOWN / malformed→INVALID, chain verification.
+- 6 new live tests (`tests/test_integration_synapse.py`): both
+  services run as real uvicorn subprocesses on 127.0.0.1:18080
+  (Synapse) and 18082 (SAIL), plus a second SAIL on 18083 pointed
+  at a dead Synapse URL; all stopped afterwards. APPROVED decision
+  recorded as a verifiable Synapse event (hash recomputed with an
+  independent canonical implementation); DENIED decision recorded;
+  Synapse unreachable → APPROVED decision with
+  synapse_recorded=false, UNKNOWN, no crash; absent cited evidence
+  → DENIED / EVIDENCE_UNKNOWN; tampered cited evidence (payload
+  edited directly in Synapse's SQLite) → DENIED /
+  EVIDENCE_INVALID; idempotent re-submission (adapter-level and
+  raw append) creates no duplicate event.
+
+One real bug found and fixed during testing: constructing
+httpx.Client with the runtime's proxy environment raised
+InvalidURL on a bracketed IPv6 NO_PROXY entry. The adapter now
+builds its client with trust_env=False (it only ever talks to a
+local Synapse URL). One test-design fix: the DENIED-recording
+test first used a resource already covered by the APPROVED test's
+lease (find_lease returned it), so it now evaluates against an
+unleased resource.
